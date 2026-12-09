@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Upgraded Windows bindings from `windows 0.62.2` / `windows-numerics 0.3.1` to `windows 0.101.0` / `windows-numerics 0.101.0`, adapting `BSTR` UTF-16 conversion and `Vector2`/`Matrix3x2` constructors.
+- Grouped `windows` and `windows-*` Cargo dependency updates in `.github/dependabot.yml` so synchronized `windows-rs` releases are opened as a single PR.
+
 ## [0.1.1] - 2026-11-24
 
 ### Changed

@@ -8,6 +8,11 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+    groups:
+      windows-rs:
+        patterns:
+          - "windows"
+          - "windows-*"
 
   - package-ecosystem: "github-actions"
     directory: "/"

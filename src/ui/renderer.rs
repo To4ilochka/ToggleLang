@@ -459,14 +459,8 @@ impl FlyoutRenderer {
             self.brush
                 .SetColor(&to_d2d_color(p.divider.scale_alpha(alpha)));
             self.target.DrawLine(
-                Vector2 {
-                    X: 0.0,
-                    Y: view.geometry.divider_y + 0.5,
-                },
-                Vector2 {
-                    X: view.geometry.width,
-                    Y: view.geometry.divider_y + 0.5,
-                },
+                Vector2::new(0.0, view.geometry.divider_y + 0.5),
+                Vector2::new(view.geometry.width, view.geometry.divider_y + 0.5),
                 &self.brush,
                 1.0,
                 None,

@@ -9,7 +9,7 @@ use windows::Win32::UI::TextServices::{
     ITfInputProcessorProfiles, TF_INPUTPROCESSORPROFILE, TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
     TF_IPPMF_FORSESSION, TF_PROFILETYPE_INPUTPROCESSOR, TF_PROFILETYPE_KEYBOARDLAYOUT,
 };
-use windows::core::{GUID, Interface};
+use windows::core::{BSTR, GUID, Interface};
 
 use crate::core::error::{AppError, AppResult};
 use crate::platform::input_api::LOTP_KEYBOARDLAYOUT;
@@ -171,7 +171,30 @@ impl TsfManager {
                 .GetLanguageProfileDescription(clsid, langid, guid_profile)
         }
         .ok()?;
-        let text = bstr.to_string();
-        (!text.is_empty()).then_some(text)
+        bstr_to_non_empty_string(&bstr)
+    }
+}
+
+fn bstr_to_non_empty_string(bstr: &BSTR) -> Option<String> {
+    (!bstr.is_empty()).then(|| String::from_utf16_lossy(bstr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_bstr_to_non_empty_string() {
+        assert_eq!(bstr_to_non_empty_string(&BSTR::new()), None);
+        assert_eq!(
+            bstr_to_non_empty_string(&BSTR::from("Microsoft IME (日本語)")).as_deref(),
+            Some("Microsoft IME (日本語)")
+        );
+        // Unpaired surrogate decodes lossily instead of dropping the description.
+        let invalid = BSTR::from_wide(&[0x0041, 0xD800, 0x0042]);
+        assert_eq!(
+            bstr_to_non_empty_string(&invalid).as_deref(),
+            Some("A\u{FFFD}B")
+        );
     }
 }
