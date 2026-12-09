@@ -149,10 +149,7 @@ impl TrayIconRenderer {
                 radiusY: 2.75 * s,
             };
             let top_knob = D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: 12.5 * s,
-                    Y: 4.25 * s,
-                },
+                point: Vector2::new(12.5 * s, 4.25 * s),
                 radiusX: 1.45 * s,
                 radiusY: 1.45 * s,
             };
@@ -198,10 +195,7 @@ impl TrayIconRenderer {
             target.DrawRoundedRectangle(&bot_rr, &brush, stroke, None);
 
             let bot_knob = D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: 3.6 * s,
-                    Y: 11.75 * s,
-                },
+                point: Vector2::new(3.6 * s, 11.75 * s),
                 radiusX: 1.35 * s,
                 radiusY: 1.35 * s,
             };
@@ -311,14 +305,7 @@ impl TrayIconRenderer {
                 bottom: size as f32 - 0.3 * s,
             };
 
-            target.SetTransform(&Matrix3x2 {
-                M11: scale_x,
-                M12: 0.0,
-                M21: 0.0,
-                M22: 1.0,
-                M31: 0.0,
-                M32: 0.0,
-            });
+            target.SetTransform(&Matrix3x2::scale(scale_x, 1.0));
             target.DrawText(
                 &wide_text,
                 &format,
