@@ -8,7 +8,6 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::model::parse_klid_from_tip;
 use crate::platform::win_util::{LibraryGuard, to_wide_null, wide_nul_to_string};
 
-pub const LOTP_INPUTPROCESSOR: u32 = 1;
 pub const LOTP_KEYBOARDLAYOUT: u32 = 2;
 
 pub const LOT_DEFAULT: u32 = 0x0001;

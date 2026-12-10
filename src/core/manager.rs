@@ -66,9 +66,19 @@ impl<B: InputBackend, S: StateRepository> LayoutManager<B, S> {
     }
 
     /// Reconciles persisted state against currently active OS layouts.
+    ///
+    /// Reloads durable state from `self.repo` first (when available) so mutations performed by a
+    /// separate CLI invocation (`togglelang disable/enable/toggle/restore`) are adopted cleanly
+    /// by a resident tray or watcher instance rather than misinterpreted as external removals.
     pub fn sync_with_system(&mut self) -> AppResult<SyncReport> {
         let live_profiles = self.backend.list_enabled()?;
         let mut report = SyncReport::default();
+
+        if let Ok(Some(persisted)) = self.repo.load()
+            && !persisted.profiles.is_empty()
+        {
+            self.state = persisted;
+        }
 
         if self.state.profiles.is_empty() {
             self.state.original_snapshot = live_profiles.iter().map(|p| p.tip_id.clone()).collect();
@@ -134,8 +144,11 @@ impl<B: InputBackend, S: StateRepository> LayoutManager<B, S> {
         }
         let prev_profiles = self.state.profiles.clone();
         let prev_active_tips = self.state.enabled_tip_ids();
-        let restore_active_after =
-            current_active_idx.and_then(|i| self.state.profiles.get(i).cloned());
+        let prev_active_profile = current_active_idx
+            .and_then(|i| self.state.profiles.get(i))
+            .filter(|p| p.enabled)
+            .cloned();
+        let activate_after = prev_active_profile.clone();
 
         for p in &mut self.state.profiles {
             p.enabled = true;
@@ -145,9 +158,11 @@ impl<B: InputBackend, S: StateRepository> LayoutManager<B, S> {
         Some(ApplyPlan {
             prev_profiles,
             prev_active_tips,
+            prev_active_profile,
             new_active_tips,
             switch_away_before: None,
-            restore_active_after,
+            activate_after,
+            switched_active: false,
             new_state: self.state.clone(),
         })
     }
@@ -232,33 +247,46 @@ impl<B: InputBackend, S: StateRepository> LayoutManager<B, S> {
 
         let prev_profiles = self.state.profiles.clone();
         let prev_active_tips = self.state.enabled_tip_ids();
+        let prev_active_profile = current_active_idx
+            .and_then(|cur_idx| self.state.profiles.get(cur_idx))
+            .filter(|p| p.enabled)
+            .cloned();
 
         let disabling_active = current_active_idx == Some(idx) && !target_enabled;
-        let desired_active_profile = match current_active_idx {
-            Some(_) if disabling_active => self
-                .state
-                .profiles
-                .iter()
-                .enumerate()
-                .find(|(i, p)| *i != idx && p.enabled)
-                .map(|(_, p)| p.clone()),
-            Some(cur_idx) => self.state.profiles.get(cur_idx).cloned(),
-            None => None,
-        };
-
-        let switch_away_before = disabling_active
-            .then(|| desired_active_profile.clone())
+        let fallback_profile = disabling_active
+            .then(|| {
+                self.state
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| *i != idx && p.enabled)
+                    .map(|(_, p)| p.clone())
+            })
             .flatten();
+
+        let switch_away_before = fallback_profile.clone();
 
         self.state.profiles[idx].enabled = target_enabled;
         let new_active_tips = self.state.enabled_tip_ids();
 
+        let activate_after = if target_enabled {
+            // Enabling a previously disabled layout immediately switches active input to it.
+            Some(self.state.profiles[idx].clone())
+        } else if disabling_active {
+            fallback_profile
+        } else {
+            prev_active_profile.clone()
+        };
+        let switched_active = target_enabled || disabling_active;
+
         Ok(Some(ApplyPlan {
             prev_profiles,
             prev_active_tips,
+            prev_active_profile,
             new_active_tips,
             switch_away_before,
-            restore_active_after: desired_active_profile,
+            activate_after,
+            switched_active,
             new_state: self.state.clone(),
         }))
     }
@@ -730,5 +758,176 @@ mod tests {
         let backend = FakeBackend::with_profiles(sample_profiles(), "0409:00000409");
         let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
         assert!(mgr.plan_restore_all(Some(0)).is_none());
+    }
+
+    #[test]
+    fn enabling_disabled_layout_activates_it_immediately() {
+        let backend = FakeBackend::with_profiles(sample_profiles(), "0409:00000409");
+        let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
+
+        mgr.set_enabled("3", false).unwrap();
+        assert_eq!(mgr.active_profile_index(), Some(0));
+
+        // Switch to Russian, then enable Ukrainian -> active layout MUST switch to Ukrainian.
+        mgr.activate("2").unwrap();
+        assert_eq!(mgr.active_profile_index(), Some(1));
+
+        mgr.set_enabled("3", true).unwrap();
+        assert_eq!(mgr.active_profile_index(), Some(2));
+        assert_eq!(
+            mgr.backend()
+                .activation_log
+                .borrow()
+                .last()
+                .map(String::as_str),
+            Some("0422:00020422")
+        );
+    }
+
+    #[test]
+    fn toggle_off_to_on_activates_newly_enabled_layout_even_without_known_active() {
+        let backend = FakeBackend::with_profiles(sample_profiles(), "0409:00000409");
+        let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
+
+        mgr.set_enabled("3", false).unwrap();
+        *mgr.backend().active_tip.borrow_mut() = None;
+
+        let (updated, plan) = mgr.plan_toggle("3", None).unwrap();
+        assert!(updated.enabled);
+        assert!(plan.switch_away_before.is_none());
+        assert_eq!(
+            plan.activate_after.as_ref().map(|p| p.tip_id.as_str()),
+            Some("0422:00020422")
+        );
+        assert!(plan.activate_after.as_ref().is_some_and(|p| p.enabled));
+    }
+
+    #[test]
+    fn enabling_already_enabled_layout_is_noop_and_keeps_active_layout() {
+        let backend = FakeBackend::with_profiles(sample_profiles(), "0409:00000409");
+        let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
+
+        mgr.backend().activation_log.borrow_mut().clear();
+        mgr.set_enabled("3", true).unwrap();
+
+        assert_eq!(mgr.active_profile_index(), Some(0));
+        assert!(mgr.backend().activation_log.borrow().is_empty());
+    }
+
+    #[test]
+    fn restore_all_preserves_current_active_layout() {
+        let backend = FakeBackend::with_profiles(sample_profiles(), "0419:00000419");
+        let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
+
+        mgr.set_enabled("3", false).unwrap();
+        assert_eq!(mgr.active_profile_index(), Some(1));
+
+        mgr.restore_all().unwrap();
+        assert_eq!(mgr.active_profile_index(), Some(1));
+    }
+
+    #[test]
+    fn resident_manager_sync_preserves_profiles_disabled_by_external_cli_instance() {
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct SharedBackend(Rc<FakeBackend>);
+        impl InputBackend for SharedBackend {
+            fn list_enabled(&self) -> AppResult<Vec<LayoutProfile>> {
+                self.0.list_enabled()
+            }
+            fn apply_enabled_order(&self, tip_ids: &[String]) -> AppResult<()> {
+                self.0.apply_enabled_order(tip_ids)
+            }
+            fn active_tip_id(&self, candidates: &[LayoutProfile]) -> Option<String> {
+                self.0.active_tip_id(candidates)
+            }
+            fn activate_profile(&self, profile: &LayoutProfile) -> AppResult<()> {
+                self.0.activate_profile(profile)
+            }
+        }
+
+        #[derive(Clone)]
+        struct SharedRepo(Rc<InMemoryRepo>);
+        impl StateRepository for SharedRepo {
+            fn load(&self) -> AppResult<Option<AppState>> {
+                self.0.load()
+            }
+            fn save(&self, state: &AppState) -> AppResult<()> {
+                self.0.save(state)
+            }
+            fn state_location(&self) -> String {
+                self.0.state_location()
+            }
+            fn recovery_location(&self) -> Option<String> {
+                self.0.recovery_location()
+            }
+        }
+
+        let backend = SharedBackend(Rc::new(FakeBackend::with_profiles(
+            sample_profiles(),
+            "0419:00000419",
+        )));
+        let repo = SharedRepo(Rc::new(InMemoryRepo::empty()));
+
+        // Resident tray instance opens when all 3 layouts are enabled.
+        let mut tray_mgr = LayoutManager::open(backend.clone(), repo.clone()).unwrap();
+        assert_eq!(tray_mgr.state().profiles.len(), 3);
+
+        // Separate CLI invocation disables Ukrainian (#3).
+        let mut cli_mgr = LayoutManager::open(backend.clone(), repo.clone()).unwrap();
+        cli_mgr.set_enabled("3", false).unwrap();
+
+        // Resident tray instance wakes on RegistryWatcher and calls `sync_with_system`:
+        // it MUST adopt `uk.enabled = false` from `repo` rather than pruning Ukrainian!
+        let report = tray_mgr.sync_with_system().unwrap();
+        assert!(report.removed_externally.is_empty());
+        assert_eq!(tray_mgr.state().profiles.len(), 3);
+        assert!(!tray_mgr.state().profiles[2].enabled);
+
+        // Subsequent CLI `enable 3` succeeds and activates Ukrainian.
+        let mut cli_mgr2 = LayoutManager::open(backend, repo).unwrap();
+        let enabled = cli_mgr2.set_enabled("3", true).unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(cli_mgr2.active_profile_index(), Some(2));
+    }
+
+    #[test]
+    fn plan_distinguishes_intentional_active_switch_from_preserving_current_active() {
+        let backend = FakeBackend::with_profiles(sample_profiles(), "0409:00000409");
+        let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
+
+        // Disabling non-active #3 while #1 is active preserves #1 without marking `switched_active`.
+        let (_p, disable_inactive) = mgr.plan_toggle("3", Some(0)).unwrap();
+        assert!(!disable_inactive.switched_active);
+        assert_eq!(
+            disable_inactive
+                .activate_after
+                .as_ref()
+                .map(|p| p.tip_id.as_str()),
+            Some("0409:00000409")
+        );
+
+        // Enabling #3 back ON marks `switched_active = true` and targets #3.
+        let (_p, enable_hidden) = mgr.plan_toggle("3", Some(0)).unwrap();
+        assert!(enable_hidden.switched_active);
+        assert_eq!(
+            enable_hidden
+                .activate_after
+                .as_ref()
+                .map(|p| p.tip_id.as_str()),
+            Some("0422:00020422")
+        );
+
+        // Disabling currently active #3 marks `switched_active = true` and switches away to #1.
+        let (_p, disable_active) = mgr.plan_toggle("3", Some(2)).unwrap();
+        assert!(disable_active.switched_active);
+        assert_eq!(
+            disable_active
+                .switch_away_before
+                .as_ref()
+                .map(|p| p.tip_id.as_str()),
+            Some("0409:00000409")
+        );
     }
 }
