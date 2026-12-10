@@ -21,7 +21,7 @@ Windows Settings only lets you *remove* a language or keyboard layout entirely. 
 ## Features
 
 - **Native Windows 11 Fluent 2 UI** — Direct2D + DirectWrite flyout with DWM Acrylic backdrop (and Mica/opaque fallback), rounded corners, automatic Dark/Light theme and Windows accent color sync, Per-Monitor V2 DPI scaling, and smooth VSync animations.
-- **Exact Order Preservation & Rollback Safety** — Re-enabling hidden layouts restores their exact original order. ToggleLang prevents disabling your last remaining active layout, switches away cleanly if you hide the currently active layout, and automatically rolls back on apply/storage errors.
+- **Exact Order Preservation & Rollback Safety** — Re-enabling hidden layouts restores their exact original order and immediately switches your active input language to the newly enabled layout. ToggleLang prevents disabling your last remaining active layout, switches away cleanly if you hide the currently active layout, and automatically rolls back on apply/storage errors.
 - **Keyboards & IMEs Supported** — Works with both classic keyboard layouts (`KBD`) and Text Services Framework input processors (`IME`) via Windows `input.dll` and TSF COM APIs.
 - **Two Tray Icon Modes** — Choose between a minimalist Fluent vector icon or a dynamic 2-letter / CJK language keycap (`EN`, `RU`, `UK`, `日`) that adapts to your taskbar theme and DPI.
 - **Live System Sync** — Watches Windows language registry changes so languages added or removed in Windows Settings stay in sync automatically.
@@ -75,7 +75,7 @@ The optimized binary will be written to `target\release\togglelang.exe`.
 - **Run `togglelang.exe`** (no arguments) — starts in the system tray. Launching a second instance wakes the existing flyout instead of spawning a duplicate.
 - **Left-click tray icon** — opens the Fluent 2 flyout:
   - Click a **row** to switch the active input layout immediately.
-  - Click the **toggle switch** on the right of a row to temporarily hide or restore that layout.
+  - Click the **toggle switch** on the right of a row to temporarily hide or restore that layout (enabling a hidden layout also switches your active input language to it immediately).
   - Navigate with `↑` / `↓`, `Enter`, `Space`, and `Esc`.
   - Click **Restore all** in the footer whenever any layout is hidden.
 - **Right-click tray icon** — access options:
@@ -99,7 +99,7 @@ togglelang [COMMAND]
 | `--show` | | Run in the system tray and open the flyout immediately |
 | `list` | `ls` | Show tracked layouts, order, and `ON`/`OFF` state |
 | `disable <selector>` | `off` | Temporarily hide a layout from `Alt+Shift` / `Win+Space` |
-| `enable <selector>` | `on` | Restore a hidden layout in its exact original position |
+| `enable <selector>` | `on` | Restore a hidden layout in its exact original position and switch to it |
 | `toggle <selector>` | | Flip a layout between `ON` and `OFF` |
 | `activate <selector>` | `switch` | Switch the active input layout for the current session |
 | `restore` | `--restore-all` | Re-enable all tracked layouts in original order |

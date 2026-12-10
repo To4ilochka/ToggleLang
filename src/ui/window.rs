@@ -1,15 +1,15 @@
 //! Win32 flyout window lifecycle (RAII `WindowGuard`) and monitor/DPI coordinate helpers.
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DestroyWindow, IDC_ARROW, LoadCursorW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, LoadCursorW,
     RegisterClassExW, RegisterWindowMessageW, WNDCLASSEXW, WNDPROC, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -18,67 +18,122 @@ use crate::platform::theme::{SystemTheme, apply_flyout_dwm};
 use crate::platform::win_util::to_wide_null;
 use crate::ui::layout::ScreenRect;
 
-const WINDOW_CLASS: &str = "ToggleLangFlyoutWnd";
+const OWNER_WINDOW_CLASS: &str = "ToggleLangOwnerWnd";
+const FLYOUT_WINDOW_CLASS: &str = "ToggleLangFlyoutWnd";
 
-/// RAII wrapper guaranteeing an owned top-level `HWND` is destroyed even if initialization fails.
-pub struct WindowGuard(HWND);
+struct OwnedHwnd(HWND);
 
-impl WindowGuard {
-    pub fn create_flyout(theme: SystemTheme, wnd_proc: WNDPROC) -> AppResult<Self> {
-        let class_name = to_wide_null(WINDOW_CLASS);
-        let title = to_wide_null("ToggleLang");
-
-        // SAFETY: Registering the flyout window class and creating our hidden topmost popup window.
-        unsafe {
-            let hinstance = GetModuleHandleW(None)
-                .map_err(|e| AppError::Backend(format!("GetModuleHandleW failed: {e}")))?;
-
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: wnd_proc,
-                hInstance: hinstance.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                0,
-                0,
-                348,
-                260,
-                None,
-                None,
-                Some(hinstance.into()),
-                None,
-            )
-            .map_err(|e| AppError::Backend(format!("CreateWindowExW failed: {e}")))?;
-
-            apply_flyout_dwm(hwnd, theme.app_dark, theme.transparency_enabled);
-            Ok(Self(hwnd))
-        }
-    }
-
-    pub fn raw(&self) -> HWND {
-        self.0
-    }
-}
-
-impl Drop for WindowGuard {
+impl Drop for OwnedHwnd {
     fn drop(&mut self) {
         if !self.0.0.is_null() {
-            // SAFETY: Destroying the owned flyout window on cleanup or init error.
+            // SAFETY: Destroying an exclusively owned `HWND`.
             unsafe {
                 let _ = DestroyWindow(self.0);
             }
         }
     }
+}
+
+/// RAII wrapper managing the visible owned flyout popup and its hidden unshown owner window.
+///
+/// Using an invisible tool-owner window allows the visible flyout to omit `WS_EX_TOOLWINDOW`
+/// (while still remaining absent from the Taskbar and `Alt+Tab`), which is required for
+/// `win32k` ShellHook and `ctfmon.exe` (`InputSwitch.dll`) to treat the open flyout as an
+/// active foreground input client and update the Windows 11 taskbar language indicator live.
+pub struct WindowGuard {
+    // Invariant: `flyout` MUST drop before `_owner` so the owned popup is destroyed first.
+    flyout: OwnedHwnd,
+    _owner: OwnedHwnd,
+}
+
+impl WindowGuard {
+    pub fn create_flyout(theme: SystemTheme, wnd_proc: WNDPROC) -> AppResult<Self> {
+        let owner_class = to_wide_null(OWNER_WINDOW_CLASS);
+        let flyout_class = to_wide_null(FLYOUT_WINDOW_CLASS);
+        let title = to_wide_null("ToggleLang");
+
+        // SAFETY: Registering window classes and creating the hidden owner + topmost owned popup.
+        unsafe {
+            let hinstance = GetModuleHandleW(None)
+                .map_err(|e| AppError::Backend(format!("GetModuleHandleW failed: {e}")))?;
+
+            let owner_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(owner_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR(owner_class.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&owner_wc);
+
+            let flyout_wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: wnd_proc,
+                hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(flyout_class.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&flyout_wc);
+
+            let owner = OwnedHwnd(
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    PCWSTR(owner_class.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance.into()),
+                    None,
+                )
+                .map_err(|e| AppError::Backend(format!("CreateWindowExW(owner) failed: {e}")))?,
+            );
+
+            let flyout = OwnedHwnd(
+                CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    PCWSTR(flyout_class.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    348,
+                    260,
+                    Some(owner.0),
+                    None,
+                    Some(hinstance.into()),
+                    None,
+                )
+                .map_err(|e| AppError::Backend(format!("CreateWindowExW(flyout) failed: {e}")))?,
+            );
+
+            apply_flyout_dwm(flyout.0, theme.app_dark, theme.transparency_enabled);
+            Ok(Self {
+                flyout,
+                _owner: owner,
+            })
+        }
+    }
+
+    pub fn raw(&self) -> HWND {
+        self.flyout.0
+    }
+}
+
+unsafe extern "system" fn owner_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Standard default message processing for the hidden unshown owner window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 pub fn register_taskbar_created_message() -> u32 {

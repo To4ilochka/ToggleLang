@@ -11,6 +11,12 @@ use crate::platform::win_util::{HandleGuard, to_wide_null};
 const MUTEX_NAME: &str = r"Local\ToggleLang_SingleInstance_Mutex";
 const WAKE_MESSAGE_NAME: &str = "ToggleLang_WakeFlyout_Msg";
 
+/// `WPARAM` payload instructing the resident tray instance to open its flyout window.
+pub const WAKE_WPARAM_SHOW_FLYOUT: usize = 0;
+/// `WPARAM` payload notifying the resident tray instance that a CLI command mutated layout
+/// state or switched the active input language (`LPARAM` = activated `HKL`, or `0` if none).
+pub const WAKE_WPARAM_CLI_SYNC: usize = 1;
+
 pub struct SingleInstanceGuard {
     _handle: HandleGuard,
     wake_message: u32,
@@ -36,7 +42,12 @@ impl SingleInstanceGuard {
             if wake_message != 0 {
                 // SAFETY: Broadcasting a registered window message to wake the existing flyout.
                 unsafe {
-                    let _ = PostMessageW(Some(HWND_BROADCAST), wake_message, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(
+                        Some(HWND_BROADCAST),
+                        wake_message,
+                        WPARAM(WAKE_WPARAM_SHOW_FLYOUT),
+                        LPARAM(0),
+                    );
                 }
             }
             return Ok(None);
@@ -50,6 +61,23 @@ impl SingleInstanceGuard {
 
     pub fn wake_message(&self) -> u32 {
         self.wake_message
+    }
+}
+
+/// Broadcasts an asynchronous state/activation sync signal to a running ToggleLang tray instance
+/// (harmless no-op when the tray application is not running).
+pub fn notify_running_instance_cli_sync(activated_hkl: Option<isize>) {
+    let wake_message = register_wake_message();
+    if wake_message != 0 {
+        // SAFETY: Non-blocking broadcast of a registered window message carrying integer values only.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND_BROADCAST),
+                wake_message,
+                WPARAM(WAKE_WPARAM_CLI_SYNC),
+                LPARAM(activated_hkl.unwrap_or(0)),
+            );
+        }
     }
 }
 

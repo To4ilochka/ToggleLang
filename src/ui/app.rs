@@ -7,30 +7,37 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP,
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE,
+    VK_UP,
 };
 use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MSG,
-    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_TIMER,
+    DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
+    MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::TrayIconMode;
+use crate::core::model::{LayoutProfile, TrayIconMode};
+use crate::core::ports::InputBackend;
 use crate::platform::SystemLayoutManager;
 use crate::platform::active_input::{
-    capture_external_foreground, foreground_hkl, notify_window_layout_change,
+    activate_current_thread_hkl, capture_external_foreground, foreground_hkl,
+    is_per_window_input_enabled, notify_window_layout_change, post_window_layout_change,
+    propagate_layout_change, restore_foreground_window, window_hkl,
 };
 use crate::platform::apply_worker::{ApplyOutcome, ApplyWorker, WM_APPLY_COMPLETE};
 use crate::platform::shell::{is_autostart_enabled, open_language_settings, set_autostart_enabled};
-use crate::platform::single_instance::SingleInstanceGuard;
+use crate::platform::single_instance::{
+    SingleInstanceGuard, WAKE_WPARAM_CLI_SYNC, WAKE_WPARAM_SHOW_FLYOUT,
+};
 use crate::platform::theme::{SystemTheme, apply_flyout_dwm};
+use crate::platform::tsf::TsfThreadFocusGuard;
 use crate::platform::watcher::RegistryWatcher;
 use crate::ui::animation::FlyoutAnimator;
 use crate::ui::graphics::GraphicsFactories;
@@ -45,24 +52,46 @@ use crate::ui::window::{
 };
 
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
+const WM_REASSERT_FOCUS: u32 = WM_APP + 3;
 
 const TIMER_ACTIVE_POLL: usize = 2;
 const TIMER_REG_DEBOUNCE: usize = 3;
 const TIMER_NOTICE_EXPIRE: usize = 4;
+const TIMER_ACTIVATE_CONFIRM: usize = 5;
+const TIMER_FLUSH_EXTERNAL_TARGET: usize = 6;
 
 const ACTIVE_POLL_MS: u32 = 250;
 const REG_DEBOUNCE_MS: u32 = 380;
 const NOTICE_DURATION_MS: u32 = 2600;
+const ACTIVATE_CONFIRM_MS: u32 = 65;
+const FLUSH_EXTERNAL_TARGET_MS: u32 = 25;
+const ACTIVATE_CONFIRM_PASSES: u8 = 2;
+
 const SELF_MUTATION_SUPPRESS: Duration = Duration::from_millis(950);
 const DISMISS_REOPEN_GUARD: Duration = Duration::from_millis(220);
 const OPEN_ACTIVATE_GUARD: Duration = Duration::from_millis(120);
+const APPLY_ACTIVATE_GUARD: Duration = Duration::from_millis(250);
 
-/// Coordinates the flyout window, domain manager, async apply worker, tray icon,
+/// Explicit focus-handoff policy when closing the flyout window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DismissMode {
+    /// User clicked outside the flyout (`WM_ACTIVATE(WA_INACTIVE)`): respect whichever external
+    /// window Windows is activating rather than forcing focus back to `prev_foreground`.
+    DeactivatedByExternalClick,
+    /// User dismissed the flyout intentionally (`Esc` or tray icon toggle): return keyboard focus
+    /// to `prev_foreground` so typing continues seamlessly in the active layout.
+    RestorePreviousForeground,
+    /// Flyout is closing to present another UI surface (tray context menu or Windows Settings).
+    KeepCurrentForeground,
+}
+
+/// Coordinates the flyout window, domain manager, async apply worker, TSF thread focus, tray icon,
 /// animation engine, and user interaction state machine.
 struct FlyoutApp {
     hwnd: HWND,
     manager: SystemLayoutManager,
     worker: ApplyWorker,
+    tsf_focus: Option<TsfThreadFocusGuard>,
     tray: TrayController,
     renderer: FlyoutRenderer,
     animator: FlyoutAnimator,
@@ -72,9 +101,13 @@ struct FlyoutApp {
     dpi: u32,
     visible: bool,
     tracking_mouse: bool,
+    focus_reassert_queued: bool,
     prev_foreground: Option<HWND>,
+    last_external_foreground: Option<HWND>,
     last_polled_hkl: Option<isize>,
     active_index: Option<usize>,
+    pending_confirm: Option<(LayoutProfile, u8)>,
+    pending_external_profile: Option<LayoutProfile>,
     last_dismissed_at: Option<Instant>,
     suppress_reg_until: Option<Instant>,
     ignore_deactivate_until: Option<Instant>,
@@ -96,6 +129,7 @@ pub fn run_tray_app(manager: SystemLayoutManager, show_immediately: bool) -> App
 
     let window = WindowGuard::create_flyout(theme, Some(wnd_proc))?;
     let hwnd = window.raw();
+    let tsf_focus = TsfThreadFocusGuard::bind(hwnd);
     // SAFETY: Querying DPI of our newly created window.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
 
@@ -128,6 +162,7 @@ pub fn run_tray_app(manager: SystemLayoutManager, show_immediately: bool) -> App
         hwnd,
         manager,
         worker,
+        tsf_focus,
         tray,
         renderer,
         animator,
@@ -137,9 +172,13 @@ pub fn run_tray_app(manager: SystemLayoutManager, show_immediately: bool) -> App
         dpi,
         visible: false,
         tracking_mouse: false,
+        focus_reassert_queued: false,
         prev_foreground: None,
+        last_external_foreground: capture_external_foreground(hwnd),
         last_polled_hkl: fg_hkl,
         active_index,
+        pending_confirm: None,
+        pending_external_profile: None,
         last_dismissed_at: None,
         suppress_reg_until: None,
         ignore_deactivate_until: None,
@@ -170,9 +209,12 @@ pub fn run_tray_app(manager: SystemLayoutManager, show_immediately: bool) -> App
         let _ = KillTimer(Some(hwnd), TIMER_ACTIVE_POLL);
         let _ = KillTimer(Some(hwnd), TIMER_REG_DEBOUNCE);
         let _ = KillTimer(Some(hwnd), TIMER_NOTICE_EXPIRE);
+        let _ = KillTimer(Some(hwnd), TIMER_ACTIVATE_CONFIRM);
+        let _ = KillTimer(Some(hwnd), TIMER_FLUSH_EXTERNAL_TARGET);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(window);
+        // Drop `FlyoutApp` (releasing `TsfThreadFocusGuard` `AssociateFocus(hwnd)`) before destroying `window`.
         drop(Box::from_raw(app_ptr));
+        drop(window);
     }
 
     Ok(())
@@ -238,11 +280,34 @@ fn run_message_loop(
 
 impl FlyoutApp {
     fn open_flyout(&mut self, anchor: Option<POINT>) {
-        self.prev_foreground = capture_external_foreground(self.hwnd);
-        let _ = self.manager.sync_with_system();
-        self.animator.sync_profiles(&self.manager.state().profiles);
-        self.active_index = resolve_active_index(&self.manager, foreground_hkl());
+        self.cancel_activation_confirm();
+        self.cancel_external_target_flush();
+        self.pending_external_profile = None;
+        self.focus_reassert_queued = false;
+
+        if let Some(ext_fg) = capture_external_foreground(self.hwnd) {
+            self.last_external_foreground = Some(ext_fg);
+            self.prev_foreground = Some(ext_fg);
+        } else if !self.visible {
+            self.prev_foreground = self.last_external_foreground;
+        }
+
+        if !self.worker.has_pending() {
+            let _ = self.manager.sync_with_system();
+            self.animator.sync_profiles(&self.manager.state().profiles);
+        }
+
+        let initial_hkl = window_hkl(self.prev_foreground).or_else(foreground_hkl);
+        if !self.worker.has_pending() {
+            self.active_index = resolve_active_index(&self.manager, initial_hkl);
+            self.last_polled_hkl = initial_hkl;
+            // Pre-align our GUI thread HKL while hidden so taking foreground never flashes
+            // a stale language on the Windows 11 taskbar indicator.
+            activate_current_thread_hkl(initial_hkl, false);
+        }
+
         self.refresh_theme_if_needed();
+        self.update_tray_badge();
 
         let pt = anchor.unwrap_or_else(default_anchor_point);
         let (work_area, target_dpi) = monitor_work_area_and_dpi(pt);
@@ -260,7 +325,7 @@ impl FlyoutApp {
         self.ignore_deactivate_until = Some(now + OPEN_ACTIVATE_GUARD);
         self.visible = true;
 
-        // SAFETY: Positioning and displaying our owned topmost flyout window.
+        // SAFETY: Positioning our owned topmost flyout popup before showing and focusing it.
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -276,30 +341,93 @@ impl FlyoutApp {
         let _ = self.renderer.resize(w_px, h_px, self.dpi);
         self.render_now();
 
+        // SAFETY: Showing the owned popup and assigning both Win32 keyboard focus and TSF
+        // `ITfDocumentMgr` focus so `ctfmon.exe` (`InputSwitch.dll`) tracks this window live.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
+        }
+        self.ensure_flyout_focus();
+    }
+
+    fn ensure_flyout_focus(&mut self) {
+        if !self.visible {
+            return;
+        }
+        // SAFETY: Focusing our visible owned flyout window on the GUI thread.
+        unsafe {
             let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        if let Some(ref tsf_focus) = self.tsf_focus {
+            tsf_focus.focus();
         }
     }
 
-    fn hide_flyout(&mut self) {
+    fn queue_focus_reassert(&mut self) {
+        if !self.visible || self.focus_reassert_queued {
+            return;
+        }
+        // SAFETY: Querying current foreground window; post async re-focus only if focus drifted.
+        unsafe {
+            if GetForegroundWindow() != self.hwnd {
+                self.focus_reassert_queued = true;
+                let _ = PostMessageW(Some(self.hwnd), WM_REASSERT_FOCUS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn on_reassert_focus(&mut self) {
+        self.focus_reassert_queued = false;
+        if self.visible {
+            self.ensure_flyout_focus();
+        }
+    }
+
+    fn dismiss_flyout(&mut self, mode: DismissMode) {
         if !self.visible {
             return;
         }
         self.visible = false;
+        self.focus_reassert_queued = false;
+        self.ignore_deactivate_until = None;
+        self.cancel_activation_confirm();
         self.animator.on_hide();
         self.interaction.reset_transient();
         self.tracking_mouse = false;
         self.last_dismissed_at = Some(Instant::now());
+
         // SAFETY: Hiding our owned flyout window cleanly.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+
+        match mode {
+            DismissMode::RestorePreviousForeground => {
+                let restored = restore_foreground_window(self.prev_foreground);
+                if let Some(profile) = self.pending_external_profile.take() {
+                    let live_hkl = self.manager.backend().find_live_hkl(&profile);
+                    let _ = self.manager.backend().activate_profile(&profile);
+                    propagate_layout_change(None, restored, live_hkl);
+                }
+            }
+            DismissMode::DeactivatedByExternalClick => {
+                if self.pending_external_profile.is_some() {
+                    if is_per_window_input_enabled() {
+                        // Allow `win32k` to finish transferring focus to the newly clicked window
+                        // before posting `WM_INPUTLANGCHANGEREQUEST` (`DefWindowProcW` requires focus).
+                        self.schedule_external_target_flush();
+                    } else {
+                        self.pending_external_profile = None;
+                    }
+                }
+            }
+            DismissMode::KeepCurrentForeground => {}
         }
     }
 
     fn toggle_flyout(&mut self, anchor: Option<POINT>) {
         if self.visible {
-            self.hide_flyout();
+            self.dismiss_flyout(DismissMode::RestorePreviousForeground);
             return;
         }
         if self
@@ -375,7 +503,7 @@ impl FlyoutApp {
                 self.toggle_flyout(Some(pt));
             }
             WM_CONTEXTMENU => {
-                self.hide_flyout();
+                self.dismiss_flyout(DismissMode::KeepCurrentForeground);
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
@@ -434,7 +562,7 @@ impl FlyoutApp {
             HitTarget::RowToggle(idx) => self.toggle_row(idx),
             HitTarget::RowActivate(idx) => self.activate_row(idx),
             HitTarget::FooterSettings => {
-                self.hide_flyout();
+                self.dismiss_flyout(DismissMode::KeepCurrentForeground);
                 let _ = open_language_settings();
             }
             HitTarget::FooterRestoreAll => self.restore_all_layouts_async(),
@@ -453,15 +581,26 @@ impl FlyoutApp {
             return;
         };
 
+        self.cancel_activation_confirm();
+
         // Optimistic domain update (< 0.1 ms) -> smooth immediate animation on UI thread,
         // while `InstallLayoutOrTip` runs asynchronously on the dedicated STA worker thread.
         match self.manager.plan_toggle(&tip_id, self.active_index) {
             Ok((_updated, plan)) => {
                 self.clear_notice();
                 self.suppress_reg_until = Some(Instant::now() + SELF_MUTATION_SUPPRESS);
-                self.ignore_deactivate_until = Some(Instant::now() + Duration::from_millis(400));
+                self.ignore_deactivate_until = Some(Instant::now() + APPLY_ACTIVATE_GUARD);
 
-                if let Some(ref next_active) = plan.restore_active_after {
+                // When disabling the currently active layout, immediately switch the foreground
+                // UI thread to the already-enabled fallback BEFORE the worker removes the old layout.
+                if let Some(ref fallback) = plan.switch_away_before {
+                    self.activate_profile_on_ui_thread(fallback);
+                    if self.visible {
+                        self.pending_external_profile = Some(fallback.clone());
+                    }
+                }
+
+                if let Some(ref next_active) = plan.activate_after {
                     self.active_index = self
                         .manager
                         .state()
@@ -470,6 +609,7 @@ impl FlyoutApp {
                         .position(|p| p.tip_id.eq_ignore_ascii_case(&next_active.tip_id));
                 }
                 self.update_tray_badge();
+                self.resize_if_visible();
                 self.worker.submit(plan);
                 self.request_vsync_frame();
             }
@@ -491,11 +631,16 @@ impl FlyoutApp {
             return;
         }
 
+        self.cancel_activation_confirm();
+        self.pending_external_profile = None;
+
         let live_hkl = self.manager.backend().find_live_hkl(&profile);
         let prev_fg = self.prev_foreground;
-        self.hide_flyout();
 
+        // Activate via TSF while our UI thread still holds foreground TSF focus, then restore
+        // focus to `prev_fg` and propagate `WM_INPUTLANGCHANGEREQUEST` directly to it.
         let _ = self.manager.activate(&profile.tip_id);
+        self.dismiss_flyout(DismissMode::KeepCurrentForeground);
         notify_window_layout_change(prev_fg, live_hkl);
 
         self.active_index = Some(idx);
@@ -507,38 +652,253 @@ impl FlyoutApp {
         let Some(plan) = self.manager.plan_restore_all(self.active_index) else {
             return;
         };
+        self.cancel_activation_confirm();
         self.clear_notice();
         self.suppress_reg_until = Some(Instant::now() + SELF_MUTATION_SUPPRESS);
-        self.ignore_deactivate_until = Some(Instant::now() + Duration::from_millis(400));
+        self.ignore_deactivate_until = Some(Instant::now() + APPLY_ACTIVATE_GUARD);
+        self.resize_if_visible();
         self.worker.submit(plan);
         self.update_tray_badge();
         self.request_vsync_frame();
     }
 
     fn on_apply_complete(&mut self) {
-        for outcome in self.worker.drain_outcomes() {
-            match outcome {
-                ApplyOutcome::Succeeded => {
-                    self.suppress_reg_until = Some(Instant::now() + Duration::from_millis(450));
-                    if self.visible {
-                        unsafe {
-                            let _ = SetForegroundWindow(self.hwnd);
-                        }
-                    }
-                    self.active_index = resolve_active_index(&self.manager, foreground_hkl());
-                    self.update_tray_badge();
-                    self.request_vsync_frame();
-                }
-                ApplyOutcome::FailedRolledBack {
-                    prev_profiles,
-                    error,
-                } => {
-                    self.manager.revert_plan(prev_profiles);
-                    self.active_index = resolve_active_index(&self.manager, foreground_hkl());
-                    self.update_tray_badge();
-                    self.show_notice(format!("Failed to update layout: {error}"));
-                }
+        let outcomes = self.worker.drain_outcomes();
+        if outcomes.is_empty() || self.worker.has_pending() {
+            // Either already drained or a newer coalesced plan is still running.
+            return;
+        }
+        let Some(outcome) = outcomes.into_iter().last() else {
+            return;
+        };
+
+        if self.visible {
+            self.ensure_flyout_focus();
+        }
+        self.ignore_deactivate_until = None;
+
+        match outcome {
+            ApplyOutcome::Succeeded {
+                activated_profile,
+                switched_active,
+            } => {
+                self.suppress_reg_until = Some(Instant::now() + Duration::from_millis(500));
+                self.sync_activated_profile(activated_profile.as_ref(), switched_active);
+                self.update_tray_badge();
+                self.resize_if_visible();
+                self.request_vsync_frame();
             }
+            ApplyOutcome::FailedRolledBack {
+                prev_profiles,
+                prev_active_profile,
+                error,
+            } => {
+                self.cancel_activation_confirm();
+                self.pending_external_profile = None;
+                self.manager.revert_plan(prev_profiles);
+                if let Some(ref prev_active) = prev_active_profile {
+                    self.activate_profile_on_ui_thread(prev_active);
+                }
+                let live_hkl = self.current_reference_hkl();
+                self.active_index = resolve_active_index(&self.manager, live_hkl);
+                self.last_polled_hkl = live_hkl;
+                self.update_tray_badge();
+                self.resize_if_visible();
+                self.show_notice(format!("Failed to update layout: {error}"));
+            }
+        }
+    }
+
+    /// Activates `profile` on the GUI thread (owning foreground Win32 + TSF `ITfThreadMgr` focus)
+    /// and propagates `WM_INPUTLANGCHANGEREQUEST` so the Windows 11 taskbar indicator, open flyout,
+    /// and target app window all update immediately without closing the flyout.
+    fn activate_profile_on_ui_thread(&mut self, profile: &LayoutProfile) -> Option<isize> {
+        if self.visible
+            && let Some(ref tsf_focus) = self.tsf_focus
+        {
+            tsf_focus.focus();
+        }
+
+        let _ = self.manager.backend().activate_profile(profile);
+        let live_hkl = self.manager.backend().find_live_hkl(profile);
+        let target_fg = if self.visible {
+            self.prev_foreground
+        } else {
+            capture_external_foreground(self.hwnd).or(self.prev_foreground)
+        };
+        propagate_layout_change(self.visible.then_some(self.hwnd), target_fg, live_hkl);
+        live_hkl
+    }
+
+    fn sync_activated_profile(&mut self, activated: Option<&LayoutProfile>, switched_active: bool) {
+        let target =
+            activated.and_then(|profile| {
+                let idx =
+                    self.manager.state().profiles.iter().position(|p| {
+                        p.enabled && p.tip_id.eq_ignore_ascii_case(&profile.tip_id)
+                    })?;
+                Some((idx, self.manager.state().profiles[idx].clone()))
+            });
+
+        if let Some((idx, profile)) = target {
+            let live_hkl = self.activate_profile_on_ui_thread(&profile);
+            self.active_index = Some(idx);
+            self.last_polled_hkl = live_hkl.or_else(|| self.current_reference_hkl());
+
+            if switched_active {
+                if self.visible {
+                    self.pending_external_profile = Some(profile.clone());
+                }
+                self.schedule_activation_confirm(profile, ACTIVATE_CONFIRM_PASSES);
+            }
+        } else {
+            let live_hkl = self.current_reference_hkl();
+            self.active_index = resolve_active_index(&self.manager, live_hkl);
+            self.last_polled_hkl = live_hkl;
+        }
+    }
+
+    fn schedule_activation_confirm(&mut self, profile: LayoutProfile, passes: u8) {
+        if passes == 0 {
+            self.cancel_activation_confirm();
+            return;
+        }
+        self.pending_confirm = Some((profile, passes));
+        // SAFETY: Arming a lightweight timer on our owned window to confirm `ctfmon.exe` convergence.
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                TIMER_ACTIVATE_CONFIRM,
+                ACTIVATE_CONFIRM_MS,
+                None,
+            );
+        }
+    }
+
+    fn cancel_activation_confirm(&mut self) {
+        if self.pending_confirm.take().is_some() {
+            // SAFETY: Stopping our confirmation timer on `self.hwnd`.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ACTIVATE_CONFIRM);
+            }
+        }
+    }
+
+    /// Re-asserts activation after `InstallLayoutOrTip` so any asynchronous `ctfmon.exe`
+    /// (`InputSwitch.dll`) profile-table reload converges deterministically to the target layout.
+    fn on_activation_confirm_tick(&mut self) {
+        if self.worker.has_pending() {
+            self.cancel_activation_confirm();
+            return;
+        }
+        let Some((profile, remaining)) = self.pending_confirm.take() else {
+            self.cancel_activation_confirm();
+            return;
+        };
+
+        let expected_idx = self
+            .manager
+            .state()
+            .profiles
+            .iter()
+            .position(|p| p.enabled && p.tip_id.eq_ignore_ascii_case(&profile.tip_id));
+
+        // Abort confirmation immediately if the profile was disabled or the user manually
+        // switched to a different layout (e.g. via `Alt+Shift`) since the initial activation.
+        if expected_idx.is_none() || expected_idx != self.active_index {
+            self.cancel_activation_confirm();
+            return;
+        }
+
+        let live_hkl = self.activate_profile_on_ui_thread(&profile);
+        if self.visible
+            && let Some(ref tsf_focus) = self.tsf_focus
+        {
+            tsf_focus.pulse_focus();
+        }
+        if live_hkl.is_some() {
+            self.last_polled_hkl = live_hkl;
+        }
+
+        if remaining > 1 {
+            self.pending_confirm = Some((profile, remaining - 1));
+        } else {
+            // SAFETY: Final pass completed; disarm timer for 0% idle CPU.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ACTIVATE_CONFIRM);
+            }
+        }
+    }
+
+    fn schedule_external_target_flush(&mut self) {
+        // SAFETY: Arming a 25 ms one-shot timer on `self.hwnd`.
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                TIMER_FLUSH_EXTERNAL_TARGET,
+                FLUSH_EXTERNAL_TARGET_MS,
+                None,
+            );
+        }
+    }
+
+    fn cancel_external_target_flush(&mut self) {
+        // SAFETY: Stopping `TIMER_FLUSH_EXTERNAL_TARGET` if armed.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_FLUSH_EXTERNAL_TARGET);
+        }
+    }
+
+    fn on_flush_external_target(&mut self) {
+        self.cancel_external_target_flush();
+        let Some(profile) = self.pending_external_profile.take() else {
+            return;
+        };
+        if self.visible {
+            return;
+        }
+        let live_hkl = self.manager.backend().find_live_hkl(&profile);
+        let target = capture_external_foreground(self.hwnd).or(self.prev_foreground);
+        post_window_layout_change(target, live_hkl);
+    }
+
+    /// Handles instant CLI -> resident tray synchronization (`WAKE_WPARAM_CLI_SYNC`).
+    fn on_cli_sync(&mut self, activated_hkl: isize) {
+        if self.worker.has_pending() {
+            return;
+        }
+        self.suppress_reg_until = Some(Instant::now() + SELF_MUTATION_SUPPRESS);
+        if self.manager.sync_with_system().is_ok() {
+            self.animator.sync_profiles(&self.manager.state().profiles);
+            let hkl_hint = (activated_hkl != 0)
+                .then_some(activated_hkl)
+                .or_else(|| self.current_reference_hkl());
+            self.active_index = resolve_active_index(&self.manager, hkl_hint);
+            self.last_polled_hkl = hkl_hint;
+
+            if activated_hkl != 0
+                && self.visible
+                && let Some(profile) = self
+                    .active_index
+                    .and_then(|i| self.manager.state().profiles.get(i).cloned())
+            {
+                let _ = self.activate_profile_on_ui_thread(&profile);
+                self.pending_external_profile = Some(profile);
+            }
+
+            self.update_tray_badge();
+            self.resize_if_visible();
+            if self.visible {
+                self.request_vsync_frame();
+            }
+        }
+    }
+
+    fn current_reference_hkl(&self) -> Option<isize> {
+        if self.visible {
+            window_hkl(Some(self.hwnd)).or_else(foreground_hkl)
+        } else {
+            foreground_hkl()
         }
     }
 
@@ -591,14 +951,50 @@ impl FlyoutApp {
         }
     }
 
-    fn on_active_poll_tick(&mut self) {
-        let fg_hkl = foreground_hkl();
-        if fg_hkl == self.last_polled_hkl {
+    fn on_input_lang_change(&mut self, hkl: isize) {
+        if self.worker.has_pending() || hkl == 0 {
             return;
         }
-        self.last_polled_hkl = fg_hkl;
+        let hkl_opt = Some(hkl);
+        self.last_polled_hkl = hkl_opt;
+        let new_active = resolve_active_index(&self.manager, hkl_opt);
+        if new_active != self.active_index {
+            // User switched input language externally (e.g. via `Alt+Shift` while flyout is open).
+            self.cancel_activation_confirm();
+            self.active_index = new_active;
+            if self.visible
+                && let Some(profile) =
+                    new_active.and_then(|i| self.manager.state().profiles.get(i).cloned())
+            {
+                self.pending_external_profile = Some(profile);
+            }
+            self.update_tray_badge();
+            if self.visible {
+                self.render_now();
+            }
+        }
+    }
 
-        let new_active = resolve_active_index(&self.manager, fg_hkl);
+    fn on_active_poll_tick(&mut self) {
+        if !self.visible
+            && let Some(fg) = capture_external_foreground(self.hwnd)
+        {
+            self.last_external_foreground = Some(fg);
+        }
+
+        // Defensive drain in case a modal popup menu loop absorbed `WM_APPLY_COMPLETE`.
+        self.on_apply_complete();
+        if self.worker.has_pending() || self.pending_confirm.is_some() {
+            return;
+        }
+
+        let live_hkl = self.current_reference_hkl();
+        if live_hkl.is_none() || live_hkl == self.last_polled_hkl {
+            return;
+        }
+        self.last_polled_hkl = live_hkl;
+
+        let new_active = resolve_active_index(&self.manager, live_hkl);
         if new_active != self.active_index {
             self.active_index = new_active;
             self.update_tray_badge();
@@ -612,16 +1008,19 @@ impl FlyoutApp {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_REG_DEBOUNCE);
         }
-        if self
-            .suppress_reg_until
-            .is_some_and(|until| Instant::now() < until)
+        if self.worker.has_pending()
+            || self
+                .suppress_reg_until
+                .is_some_and(|until| Instant::now() < until)
         {
             return;
         }
 
         if self.manager.sync_with_system().is_ok() {
             self.animator.sync_profiles(&self.manager.state().profiles);
-            self.active_index = resolve_active_index(&self.manager, foreground_hkl());
+            let live_hkl = self.current_reference_hkl();
+            self.active_index = resolve_active_index(&self.manager, live_hkl);
+            self.last_polled_hkl = live_hkl;
             self.update_tray_badge();
             self.resize_if_visible();
             if self.visible {
@@ -735,7 +1134,7 @@ impl FlyoutApp {
             return;
         }
         match vk {
-            x if x == VK_ESCAPE.0 => self.hide_flyout(),
+            x if x == VK_ESCAPE.0 => self.dismiss_flyout(DismissMode::RestorePreviousForeground),
             x if x == VK_DOWN.0 => {
                 if self.interaction.move_focus_down(count, self.active_index) {
                     self.render_now();
@@ -778,7 +1177,11 @@ unsafe extern "system" fn wnd_proc(
     };
 
     if msg == app.wake_message && app.wake_message != 0 {
-        app.open_flyout(None);
+        match wparam.0 {
+            WAKE_WPARAM_SHOW_FLYOUT => app.open_flyout(None),
+            WAKE_WPARAM_CLI_SYNC => app.on_cli_sync(lparam.0),
+            _ => {}
+        }
         return LRESULT(0);
     }
 
@@ -800,6 +1203,10 @@ unsafe extern "system" fn wnd_proc(
             app.on_apply_complete();
             LRESULT(0)
         }
+        WM_REASSERT_FOCUS => {
+            app.on_reassert_focus();
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -816,14 +1223,20 @@ unsafe extern "system" fn wnd_proc(
         WM_ACTIVATE => {
             let state = (wparam.0 as u32) & 0xFFFF;
             if state == WA_INACTIVE {
-                let guarded = app
-                    .ignore_deactivate_until
-                    .is_some_and(|until| Instant::now() < until);
-                if !guarded {
-                    app.hide_flyout();
+                let guarded = app.worker.has_pending()
+                    || app
+                        .ignore_deactivate_until
+                        .is_some_and(|until| Instant::now() < until);
+                if guarded {
+                    app.queue_focus_reassert();
+                } else {
+                    app.dismiss_flyout(DismissMode::DeactivatedByExternalClick);
                 }
             }
-            LRESULT(0)
+            // Drop `RefMut` before delegating to `DefWindowProcW` so synchronous `WM_SETFOCUS` /
+            // `WM_KILLFOCUS` / `WM_IME_SETCONTEXT` callbacks never encounter a `RefCell` conflict.
+            drop(app);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
             app.on_mouse_move(lparam);
@@ -878,9 +1291,16 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_ACTIVE_POLL => app.on_active_poll_tick(),
                 TIMER_REG_DEBOUNCE => app.on_registry_sync_debounced(),
                 TIMER_NOTICE_EXPIRE => app.on_notice_expired(),
+                TIMER_ACTIVATE_CONFIRM => app.on_activation_confirm_tick(),
+                TIMER_FLUSH_EXTERNAL_TARGET => app.on_flush_external_target(),
                 _ => {}
             }
             LRESULT(0)
+        }
+        WM_INPUTLANGCHANGE => {
+            app.on_input_lang_change(lparam.0);
+            drop(app);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETTINGCHANGE => {
             app.on_setting_change();
@@ -892,7 +1312,7 @@ unsafe extern "system" fn wnd_proc(
             app.update_tray_badge();
             app.resize_if_visible();
             if app.visible {
-                app.render_now();
+                self_render_after_dpi(&mut app);
             }
             LRESULT(0)
         }
@@ -900,8 +1320,15 @@ unsafe extern "system" fn wnd_proc(
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            drop(app);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
+}
+
+fn self_render_after_dpi(app: &mut FlyoutApp) {
+    app.render_now();
 }
 
 fn resolve_active_index(mgr: &SystemLayoutManager, fg_hkl: Option<isize>) -> Option<usize> {

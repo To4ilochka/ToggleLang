@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Automatically switch the active Windows input language to a layout/IME immediately when re-enabling it (both in the GUI flyout while keeping the flyout open and via CLI `enable`/`toggle`), flushing the TSF assembly cache (`TF_InvalidAssemblyListCacheIfExist`), activating `HKL` + TSF profiles on the foreground `ITfThreadMgr`-focused owned flyout window so the Windows 11 taskbar indicator updates live, propagating `WM_INPUTLANGCHANGEREQUEST` in both global and per-window input modes, and keeping CLI and resident tray state synchronized.
 - Upgraded Windows bindings from `windows 0.62.2` / `windows-numerics 0.3.1` to `windows 0.101.0` / `windows-numerics 0.101.0`, adapting `BSTR` UTF-16 conversion and `Vector2`/`Matrix3x2` constructors.
 - Grouped `windows` and `windows-*` Cargo dependency updates in `.github/dependabot.yml` so synchronized `windows-rs` releases are opened as a single PR.
 

@@ -5,7 +5,9 @@ use crate::core::manager::LayoutManager;
 use crate::core::model::{LayoutProfile, ProfileKind};
 use crate::core::ports::{InputBackend, StateRepository};
 use crate::platform::SystemLayoutManager;
+use crate::platform::active_input::post_foreground_layout_change;
 use crate::platform::registry::read_diagnostics;
+use crate::platform::single_instance::notify_running_instance_cli_sync;
 use crate::platform::watcher::watch_language_registry;
 
 /// Parsed CLI command (Command pattern: decouples argument parsing from execution).
@@ -116,7 +118,10 @@ pub fn execute(
         }
         domain_cmd => {
             let mut mgr = open_manager()?;
-            execute_domain_command(&domain_cmd, &mut mgr, &mut stdout)
+            let prev_active = mgr.active_profile_index();
+            execute_domain_command(&domain_cmd, &mut mgr, &mut stdout)?;
+            notify_cli_foreground_if_switched(&domain_cmd, &mgr, prev_active);
+            Ok(())
         }
     }
 }
@@ -182,6 +187,44 @@ pub fn execute_domain_command<B: InputBackend, S: StateRepository>(
                 "Non-domain command cannot be dispatched to execute_domain_command".into(),
             ))
         }
+    }
+}
+
+fn notify_cli_foreground_if_switched(
+    command: &Command,
+    mgr: &SystemLayoutManager,
+    prev_active: Option<usize>,
+) {
+    let new_active = mgr.active_profile_index();
+    let should_switch_fg = match command {
+        Command::Activate(_) => new_active.is_some(),
+        Command::Enable(_) | Command::Toggle(_) | Command::Disable(_) => {
+            new_active.is_some() && new_active != prev_active
+        }
+        _ => false,
+    };
+
+    let activated_hkl = if should_switch_fg {
+        let hkl = new_active
+            .and_then(|i| mgr.state().profiles.get(i))
+            .and_then(|profile| mgr.backend().find_live_hkl(profile));
+        post_foreground_layout_change(hkl);
+        hkl
+    } else {
+        None
+    };
+
+    let mutated_or_activated = matches!(
+        command,
+        Command::Disable(_)
+            | Command::Enable(_)
+            | Command::Toggle(_)
+            | Command::Activate(_)
+            | Command::Restore
+            | Command::Enforce
+    );
+    if mutated_or_activated {
+        notify_running_instance_cli_sync(activated_hkl);
     }
 }
 
@@ -310,7 +353,7 @@ GUI MODES:
 CLI COMMANDS:
   list                     Show tracked layouts, order, and ON/OFF state
   disable <idx|tip|bcp47>  Temporarily hide a layout from Alt+Shift and Win+Space
-  enable  <idx|tip|bcp47>  Restore a hidden layout in its exact original position
+  enable  <idx|tip|bcp47>  Restore a hidden layout in its original position and switch to it
   toggle  <idx|tip|bcp47>  Flip a layout between ON and OFF
   activate <idx|tip|bcp47> Switch active input layout for the current session
   restore | --restore-all  Re-enable all tracked layouts in original order
@@ -375,12 +418,31 @@ mod tests {
     fn executes_domain_commands_through_ports_and_formats_output() {
         let backend = FakeBackend::with_profiles(sample_profiles(), "0409:00000409");
         let mut mgr = LayoutManager::open(backend, InMemoryRepo::empty()).unwrap();
-        let mut buf = Vec::new();
 
+        let mut buf = Vec::new();
         execute_domain_command(&Command::Disable("3".into()), &mut mgr, &mut buf).unwrap();
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("Disabled [УКР]"));
         assert!(out.contains("Active in Alt+Shift / Win+Space: 2/3"));
+
+        let mut buf = Vec::new();
+        execute_domain_command(&Command::Enable("3".into()), &mut mgr, &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("Enabled [УКР]"));
+        assert!(out.contains(" * [3] [ON ] УКР"));
+        assert_eq!(mgr.active_profile_index(), Some(2));
+
+        let mut buf = Vec::new();
+        execute_domain_command(&Command::Toggle("3".into()), &mut mgr, &mut buf).unwrap();
+        assert!(String::from_utf8(buf).unwrap().contains("Disabled [УКР]"));
+        assert_eq!(mgr.active_profile_index(), Some(0));
+
+        let mut buf = Vec::new();
+        execute_domain_command(&Command::Toggle("3".into()), &mut mgr, &mut buf).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("Enabled [УКР]"));
+        assert!(out.contains(" * [3] [ON ] УКР"));
+        assert_eq!(mgr.active_profile_index(), Some(2));
 
         let mut buf = Vec::new();
         execute_domain_command(&Command::Activate("2".into()), &mut mgr, &mut buf).unwrap();

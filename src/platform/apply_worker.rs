@@ -15,9 +15,13 @@ pub const WM_APPLY_COMPLETE: u32 = WM_APP + 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    Succeeded,
+    Succeeded {
+        activated_profile: Option<LayoutProfile>,
+        switched_active: bool,
+    },
     FailedRolledBack {
         prev_profiles: Vec<LayoutProfile>,
+        prev_active_profile: Option<LayoutProfile>,
         error: String,
     },
 }
@@ -25,8 +29,10 @@ pub enum ApplyOutcome {
 /// Dedicated background worker that runs `ApplyPlan::execute` completely off the UI thread
 /// so flyout animations stay locked at 60–240 Hz with 0 ms jank.
 pub struct ApplyWorker {
-    tx: Option<Sender<ApplyPlan>>,
-    outcomes_rx: Receiver<ApplyOutcome>,
+    tx: Option<Sender<(u64, ApplyPlan)>>,
+    outcomes_rx: Receiver<(u64, ApplyOutcome)>,
+    submitted_seq: u64,
+    completed_seq: u64,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -58,8 +64,8 @@ impl ApplyWorker {
         F: FnOnce() -> AppResult<(B, S)> + Send + 'static,
         N: Fn() + Send + 'static,
     {
-        let (plan_tx, plan_rx) = mpsc::channel::<ApplyPlan>();
-        let (outcome_tx, outcome_rx) = mpsc::channel::<ApplyOutcome>();
+        let (plan_tx, plan_rx) = mpsc::channel::<(u64, ApplyPlan)>();
+        let (outcome_tx, outcome_rx) = mpsc::channel::<(u64, ApplyOutcome)>();
         let (ready_tx, ready_rx) = mpsc::channel::<AppResult<()>>();
 
         let handle = thread::Builder::new()
@@ -83,6 +89,8 @@ impl ApplyWorker {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(plan_tx),
                 outcomes_rx: outcome_rx,
+                submitted_seq: 0,
+                completed_seq: 0,
                 handle: Some(handle),
             }),
             Ok(Err(err)) => {
@@ -99,15 +107,28 @@ impl ApplyWorker {
     }
 
     /// Enqueues an `ApplyPlan` for immediate off-thread execution.
-    pub fn submit(&self, plan: ApplyPlan) {
+    pub fn submit(&mut self, plan: ApplyPlan) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(plan);
+            let next_seq = self.submitted_seq + 1;
+            if tx.send((next_seq, plan)).is_ok() {
+                self.submitted_seq = next_seq;
+            }
         }
     }
 
+    /// Returns `true` while one or more submitted plans have not yet produced a drained outcome.
+    pub fn has_pending(&self) -> bool {
+        self.completed_seq < self.submitted_seq
+    }
+
     /// Drains all completed apply outcomes posted by the worker thread without blocking.
-    pub fn drain_outcomes(&self) -> Vec<ApplyOutcome> {
-        self.outcomes_rx.try_iter().collect()
+    pub fn drain_outcomes(&mut self) -> Vec<ApplyOutcome> {
+        let mut out = Vec::new();
+        for (seq, outcome) in self.outcomes_rx.try_iter() {
+            self.completed_seq = self.completed_seq.max(seq);
+            out.push(outcome);
+        }
+        out
     }
 
     /// Closes the submission channel and waits for any in-flight plan to finish cleanly.
@@ -129,30 +150,35 @@ impl Drop for ApplyWorker {
 fn worker_loop<B, S, N>(
     backend: &B,
     repo: &S,
-    rx: Receiver<ApplyPlan>,
-    outcomes: Sender<ApplyOutcome>,
+    rx: Receiver<(u64, ApplyPlan)>,
+    outcomes: Sender<(u64, ApplyOutcome)>,
     notify: N,
 ) where
     B: InputBackend,
     S: StateRepository,
     N: Fn(),
 {
-    while let Ok(mut merged) = rx.recv() {
+    while let Ok((mut batch_seq, mut merged)) = rx.recv() {
         // Coalesce rapid successive toggles into a single atomic OS apply while preserving
         // the original rollback baseline and any switch-away protection.
-        while let Ok(newer) = rx.try_recv() {
+        while let Ok((newer_seq, newer)) = rx.try_recv() {
+            batch_seq = batch_seq.max(newer_seq);
             merged = ApplyPlan::coalesce(merged, newer);
         }
 
         let outcome = match merged.execute(backend, repo) {
-            Ok(()) => ApplyOutcome::Succeeded,
+            Ok(()) => ApplyOutcome::Succeeded {
+                activated_profile: merged.activate_after,
+                switched_active: merged.switched_active,
+            },
             Err(err) => ApplyOutcome::FailedRolledBack {
                 prev_profiles: merged.prev_profiles,
+                prev_active_profile: merged.prev_active_profile,
                 error: err.to_string(),
             },
         };
 
-        let _ = outcomes.send(outcome);
+        let _ = outcomes.send((batch_seq, outcome));
         notify();
     }
 }
@@ -284,17 +310,28 @@ mod tests {
         .unwrap();
 
         let en = profile("0409:00000409", true);
+        assert!(!worker.has_pending());
         worker.submit(ApplyPlan {
             prev_profiles: vec![en.clone()],
             prev_active_tips: vec!["0409:00000409".into(), "0419:00000419".into()],
+            prev_active_profile: Some(en.clone()),
             new_active_tips: vec!["0409:00000409".into()],
             switch_away_before: Some(en.clone()),
-            restore_active_after: Some(en),
+            activate_after: Some(en.clone()),
+            switched_active: true,
             new_state: AppState::default(),
         });
+        assert!(worker.has_pending());
         worker.shutdown();
 
-        assert_eq!(worker.drain_outcomes(), vec![ApplyOutcome::Succeeded]);
+        assert_eq!(
+            worker.drain_outcomes(),
+            vec![ApplyOutcome::Succeeded {
+                activated_profile: Some(en),
+                switched_active: true,
+            }]
+        );
+        assert!(!worker.has_pending());
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
         assert_eq!(*applied.lock().unwrap(), vec![vec!["0409:00000409"]]);
         assert_eq!(saved.lock().unwrap().len(), 1);
@@ -331,9 +368,11 @@ mod tests {
         worker.submit(ApplyPlan {
             prev_profiles: prev.clone(),
             prev_active_tips: vec!["0409:00000409".into(), "0419:00000419".into()],
+            prev_active_profile: None,
             new_active_tips: vec!["0409:00000409".into()],
             switch_away_before: None,
-            restore_active_after: None,
+            activate_after: None,
+            switched_active: false,
             new_state: AppState::default(),
         });
         worker.shutdown();
@@ -391,13 +430,16 @@ mod tests {
         .unwrap();
 
         let en = profile("0409:00000409", true);
+        let uk = profile("0422:00020422", true);
         // Plan 1 starts executing and deterministically signals entry before pausing.
         worker.submit(ApplyPlan {
             prev_profiles: vec![en.clone()],
             prev_active_tips: vec!["0409:00000409".into(), "0419:00000419".into()],
+            prev_active_profile: Some(en.clone()),
             new_active_tips: vec!["0409:00000409".into()],
             switch_away_before: None,
-            restore_active_after: None,
+            activate_after: None,
+            switched_active: false,
             new_state: AppState::default(),
         });
         entered_rx.recv().unwrap();
@@ -406,28 +448,43 @@ mod tests {
         worker.submit(ApplyPlan {
             prev_profiles: vec![en.clone()],
             prev_active_tips: vec!["0409:00000409".into()],
+            prev_active_profile: Some(en.clone()),
             new_active_tips: vec!["0409:00000409".into(), "0419:00000419".into()],
             switch_away_before: Some(en.clone()),
-            restore_active_after: None,
+            activate_after: None,
+            switched_active: false,
             new_state: AppState::default(),
         });
         worker.submit(ApplyPlan {
             prev_profiles: vec![en.clone()],
             prev_active_tips: vec!["0409:00000409".into(), "0419:00000419".into()],
+            prev_active_profile: Some(en.clone()),
             new_active_tips: vec![
                 "0409:00000409".into(),
                 "0419:00000419".into(),
                 "0422:00020422".into(),
             ],
             switch_away_before: None,
-            restore_active_after: Some(en),
+            activate_after: Some(uk.clone()),
+            switched_active: true,
             new_state: AppState::default(),
         });
 
+        assert!(worker.has_pending());
         // Unblock Plan 1 and let the worker coalesce & execute Plan (2+3).
         release_tx.send(()).unwrap();
         worker.shutdown();
 
+        let outcomes = worker.drain_outcomes();
+        assert!(!worker.has_pending());
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            outcomes[1],
+            ApplyOutcome::Succeeded {
+                activated_profile: Some(uk),
+                switched_active: true,
+            }
+        );
         assert_eq!(completed.load(Ordering::SeqCst), 2);
         assert_eq!(
             *applied.lock().unwrap(),
@@ -440,8 +497,11 @@ mod tests {
                 ],
             ]
         );
-        // Switch-away from Plan 2 survived coalescing into Plan 3.
-        assert_eq!(activated.lock().unwrap().len(), 2);
+        // Switch-away from Plan 2 survived coalescing into Plan 3, and Plan 3 activated UK.
+        assert_eq!(
+            *activated.lock().unwrap(),
+            vec!["0409:00000409".to_string(), "0422:00020422".to_string()]
+        );
     }
 
     #[test]
